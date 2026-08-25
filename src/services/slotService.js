@@ -34,21 +34,28 @@ function allocateSlot(containerType, isDangerous, estimatedDepartureTime) {
     throw new Error(`未配置 ${containerType}${isDangerous ? '(危险品)' : ''} 的堆区分配规则`);
   }
 
-  let lastError = null;
-  const triedZones = [];
+  // 危险品箱只能进入危险品区(D/E)，普通箱只能进入普通区(A/B/C)，
+  // 配置错误或不兼容的规则一律拒绝，不允许静默使用
+  const allowedZones = isDangerous ? DANGEROUS_ZONES : NORMAL_ZONES;
+  const zoneDesc = isDangerous ? '危险品区' : '普通区';
+  const diagnostics = [];
 
   for (const rule of rules) {
-    triedZones.push(`${rule.zone}(${rule.slot_container_type},p${rule.priority})`);
+    if (!allowedZones.includes(rule.zone)) {
+      diagnostics.push(`${rule.zone}区(非法配置：${containerType}${isDangerous ? '(危险品)' : ''}禁止进入非${zoneDesc})`);
+      continue;
+    }
 
-    const slotContainerTypes = [rule.slot_container_type];
-    const compatibleTypes = getCompatibleSlotTypes(containerType);
-    const placeholders = slotContainerTypes.map(() => '?').join(',');
+    if (!isSlotCompatible(rule.slot_container_type, containerType)) {
+      diagnostics.push(`${rule.zone}区(堆位箱型 ${rule.slot_container_type} 与箱型 ${containerType} 不兼容)`);
+      continue;
+    }
 
     const query = `
       SELECT slot_code, zone, bay, row, tier, container_type
       FROM slots
       WHERE zone = ?
-        AND container_type IN (${placeholders})
+        AND container_type = ?
         AND is_occupied = 0
         AND is_sealed = 0
       ORDER BY 
@@ -62,16 +69,39 @@ function allocateSlot(containerType, isDangerous, estimatedDepartureTime) {
       LIMIT 1
     `;
 
-    const params = [rule.zone, ...slotContainerTypes, estimatedDepartureTime, estimatedDepartureTime];
-    const slot = db.prepare(query).get(...params);
+    const slot = db.prepare(query).get(rule.zone, rule.slot_container_type, estimatedDepartureTime, estimatedDepartureTime);
 
     if (slot) {
       return { ...slot, rule_remark: rule.remark };
     }
+
+    diagnostics.push(describeZoneUnavailable(rule.zone, rule.slot_container_type));
   }
 
-  const zoneDesc = rules.map(r => `${r.zone}区(${r.remark})`).join(' → ');
-  throw new Error(`${containerType}${isDangerous ? '(危险品)' : ''} 所有可用堆区均已满或封闭，分配路径: ${zoneDesc}`);
+  const label = `${containerType}${isDangerous ? '(危险品)' : ''}`;
+  throw new Error(`无法为 ${label} 分配${zoneDesc}堆位：${diagnostics.join('；')}`);
+}
+
+// 返回某堆区不可用的明确原因：已封闭 / 容量不足
+function describeZoneUnavailable(zone, slotContainerType) {
+  const stat = db.prepare(`
+    SELECT COUNT(*) AS total,
+           SUM(CASE WHEN is_occupied = 1 THEN 1 ELSE 0 END) AS occupied,
+           SUM(CASE WHEN is_sealed = 1 AND is_occupied = 0 THEN 1 ELSE 0 END) AS sealed
+    FROM slots
+    WHERE zone = ? AND container_type = ?
+  `).get(zone, slotContainerType);
+
+  if (!stat || stat.total === 0) {
+    return `${zone}区(无 ${slotContainerType} 堆位)`;
+  }
+  if (stat.sealed > 0 && stat.occupied === 0) {
+    return `${zone}区已封闭，无法分配`;
+  }
+  if (stat.sealed === 0 && stat.occupied > 0) {
+    return `${zone}区容量不足(${stat.total} 个堆位已全部占用)`;
+  }
+  return `${zone}区容量不足(占用 ${stat.occupied} 个、封闭 ${stat.sealed} 个，共 ${stat.total} 个)`;
 }
 
 function container_type_full_name(type) {

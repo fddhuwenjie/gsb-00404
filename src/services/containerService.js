@@ -29,10 +29,13 @@ function containerArrival(data) {
     throw new Error(`箱号 ${containerNo} 已在场内，状态: ${getStatusText(existing.status)}，禁止重复进场`);
   }
 
-  const slot = slotService.allocateSlot(containerType, isDangerous, estimatedDepartureTime);
-
+  // 堆位分配、占用、箱记录、进场记录必须在同一事务中完成：
+  // 任一步失败整体回滚，不会留下半条进场记录
+  let allocatedSlot = null;
   const transaction = db.transaction(() => {
+    const slot = slotService.allocateSlot(containerType, isDangerous, estimatedDepartureTime);
     slotService.occupySlot(slot.slot_code, containerNo);
+    allocatedSlot = slot;
 
     if (existing && existing.status === 'departed') {
       db.prepare(`
@@ -72,8 +75,8 @@ function containerArrival(data) {
 
   return {
     containerNo,
-    slot: slot.slot_code,
-    zone: slot.zone,
+    slot: allocatedSlot.slot_code,
+    zone: allocatedSlot.zone,
     arrivalTime: new Date().toLocaleString('zh-CN'),
   };
 }
