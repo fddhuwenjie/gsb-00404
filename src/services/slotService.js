@@ -34,14 +34,26 @@ function allocateSlot(containerType, isDangerous, estimatedDepartureTime) {
     throw new Error(`未配置 ${containerType}${isDangerous ? '(危险品)' : ''} 的堆区分配规则`);
   }
 
-  let lastError = null;
   const triedZones = [];
 
   for (const rule of rules) {
+    // 危险品箱只能进入危险品区；普通箱只能进入普通区。
+    // 即使配置存在跨区兜底规则，也必须在此过滤，防止危险品落入普通堆位。
+    if (isDangerous && !DANGEROUS_ZONES.includes(rule.zone)) {
+      continue;
+    }
+    if (!isDangerous && DANGEROUS_ZONES.includes(rule.zone)) {
+      continue;
+    }
+
+    // 堆位箱型必须与集装箱箱型兼容，避免把 40GP 塞进 20GP 堆位这类不兼容分配。
+    if (!isSlotCompatible(rule.slot_container_type, containerType)) {
+      continue;
+    }
+
     triedZones.push(`${rule.zone}(${rule.slot_container_type},p${rule.priority})`);
 
     const slotContainerTypes = [rule.slot_container_type];
-    const compatibleTypes = getCompatibleSlotTypes(containerType);
     const placeholders = slotContainerTypes.map(() => '?').join(',');
 
     const query = `
@@ -70,8 +82,17 @@ function allocateSlot(containerType, isDangerous, estimatedDepartureTime) {
     }
   }
 
-  const zoneDesc = rules.map(r => `${r.zone}区(${r.remark})`).join(' → ');
-  throw new Error(`${containerType}${isDangerous ? '(危险品)' : ''} 所有可用堆区均已满或封闭，分配路径: ${zoneDesc}`);
+  if (isDangerous && triedZones.length === 0) {
+    throw new Error(
+      `危险品箱 ${containerType} 无可用危险品堆区（危险品区: ${DANGEROUS_ZONES.join('、')}），` +
+      `请检查堆区分配规则配置`
+    );
+  }
+
+  const zoneDesc = triedZones.length > 0 ? triedZones.join(' → ') : '无匹配堆区';
+  throw new Error(
+    `${containerType}${isDangerous ? '(危险品)' : ''} 所有可用堆区均已满或封闭，分配路径: ${zoneDesc}`
+  );
 }
 
 function container_type_full_name(type) {
