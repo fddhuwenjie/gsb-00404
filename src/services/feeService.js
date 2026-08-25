@@ -11,7 +11,28 @@ const STORAGE_FEE_RATES = {
 };
 
 const FREE_DAYS = 3;
+const NORMAL_RATE_DAYS = 4;
 const INSPECTION_FEE = 200;
+
+// 统一的堆存费口径：免费天数、普通费率档、超期费率档、天数向上取整
+// 单箱费用计算与费用统计必须共用此函数，禁止各自实现
+function computeStorageFeeBreakdown(containerType, arrivalTime, now = new Date()) {
+  const arrival = new Date(arrivalTime);
+  const diffDays = Math.ceil(Math.abs(now - arrival) / (1000 * 60 * 60 * 24));
+  const rate = STORAGE_FEE_RATES[containerType];
+
+  let normalDays = 0;
+  let overtimeDays = 0;
+  let storageFee = 0;
+
+  if (rate && diffDays > FREE_DAYS) {
+    normalDays = Math.min(diffDays - FREE_DAYS, NORMAL_RATE_DAYS);
+    overtimeDays = Math.max(0, diffDays - FREE_DAYS - NORMAL_RATE_DAYS);
+    storageFee = normalDays * rate.normal + overtimeDays * rate.overtime;
+  }
+
+  return { totalDays: diffDays, freeDays: FREE_DAYS, normalDays, overtimeDays, storageFee };
+}
 
 function calculateStorageFee(containerNo) {
   const container = getContainer(containerNo);
@@ -23,19 +44,8 @@ function calculateStorageFee(containerNo) {
     return { totalFee: container.total_fee, paidAmount: container.paid_amount };
   }
 
-  const arrivalTime = new Date(container.arrival_time);
-  const now = new Date();
-  const diffTime = Math.abs(now - arrivalTime);
-  const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
-  const rate = STORAGE_FEE_RATES[container.container_type];
-  let storageFee = 0;
-
-  if (diffDays > FREE_DAYS) {
-    const normalDays = Math.min(diffDays - FREE_DAYS, 4);
-    const overtimeDays = Math.max(0, diffDays - FREE_DAYS - 4);
-    storageFee = normalDays * rate.normal + overtimeDays * rate.overtime;
-  }
+  const breakdown = computeStorageFeeBreakdown(container.container_type, container.arrival_time);
+  const { totalDays: diffDays, storageFee } = breakdown;
 
   const totalFee = storageFee + INSPECTION_FEE;
 
@@ -159,34 +169,38 @@ function getStorageFeeStats(startDate, endDate) {
   const start = startDate || new Date(new Date().setDate(1)).toISOString().split('T')[0];
   const end = endDate || new Date().toISOString().split('T')[0];
 
-  const query = `
-    SELECT 
-      c.container_type,
-      COUNT(DISTINCT c.container_no) as container_count,
-      SUM(
-        CASE 
-          WHEN julianday('now') - julianday(c.arrival_time) > ${FREE_DAYS}
-          THEN (julianday('now') - julianday(c.arrival_time) - ${FREE_DAYS}) 
-               * CASE c.container_type
-                   WHEN '20GP' THEN 50
-                   WHEN '40GP' THEN 80
-                   WHEN '40HQ' THEN 100
-                   ELSE 50
-                 END
-          ELSE 0
-        END
-      ) as estimated_storage_fee,
-      SUM(c.total_fee) as total_fee,
-      SUM(c.paid_amount) as total_paid,
-      SUM(c.total_fee - c.paid_amount) as total_unpaid
-    FROM containers c
-    WHERE c.status IN ('in_yard', 'locked')
-      AND c.arrival_time BETWEEN ? AND ?
-    GROUP BY c.container_type
-    ORDER BY total_fee DESC
-  `;
+  // 与单箱费用计算保持同一口径：逐箱调用 computeStorageFeeBreakdown 汇总，
+  // 免费天数、普通费率档、超期费率档完全一致
+  const containers = db.prepare(`
+    SELECT container_no, container_type, arrival_time, total_fee, paid_amount
+    FROM containers
+    WHERE status IN ('in_yard', 'locked')
+      AND arrival_time BETWEEN ? AND ?
+  `).all(start + ' 00:00:00', end + ' 23:59:59');
 
-  return db.prepare(query).all(start + ' 00:00:00', end + ' 23:59:59');
+  const statsByType = new Map();
+  for (const c of containers) {
+    const { storageFee } = computeStorageFeeBreakdown(c.container_type, c.arrival_time);
+    let agg = statsByType.get(c.container_type);
+    if (!agg) {
+      agg = {
+        container_type: c.container_type,
+        container_count: 0,
+        estimated_storage_fee: 0,
+        total_fee: 0,
+        total_paid: 0,
+        total_unpaid: 0,
+      };
+      statsByType.set(c.container_type, agg);
+    }
+    agg.container_count += 1;
+    agg.estimated_storage_fee += storageFee;
+    agg.total_fee += c.total_fee;
+    agg.total_paid += c.paid_amount;
+    agg.total_unpaid += c.total_fee - c.paid_amount;
+  }
+
+  return [...statsByType.values()].sort((a, b) => b.total_fee - a.total_fee);
 }
 
 function getOverdueContainers(page = 1, pageSize = 20) {
@@ -222,7 +236,9 @@ module.exports = {
   getFeeRecords,
   getStorageFeeStats,
   getOverdueContainers,
+  computeStorageFeeBreakdown,
   FREE_DAYS,
+  NORMAL_RATE_DAYS,
   STORAGE_FEE_RATES,
   INSPECTION_FEE,
 };
