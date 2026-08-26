@@ -34,14 +34,30 @@ function allocateSlot(containerType, isDangerous, estimatedDepartureTime) {
     throw new Error(`未配置 ${containerType}${isDangerous ? '(危险品)' : ''} 的堆区分配规则`);
   }
 
-  let lastError = null;
-  const triedZones = [];
+  let sealedZones = [];
+  let fullZones = [];
+  let incompatibleZones = [];
 
   for (const rule of rules) {
-    triedZones.push(`${rule.zone}(${rule.slot_container_type},p${rule.priority})`);
+    if (!isSlotCompatible(rule.slot_container_type, containerType)) {
+      incompatibleZones.push(`${rule.zone}区(堆位${rule.slot_container_type}与箱型${containerType}不兼容)`);
+      continue;
+    }
+
+    const zoneSealedCount = db.prepare(`
+      SELECT COUNT(*) as count FROM slots WHERE zone = ? AND is_sealed = 1
+    `).get(rule.zone).count;
+
+    const zoneTotalCount = db.prepare(`
+      SELECT COUNT(*) as count FROM slots WHERE zone = ? AND container_type = ?
+    `).get(rule.zone, rule.slot_container_type).count;
+
+    if (zoneSealedCount === zoneTotalCount && zoneTotalCount > 0) {
+      sealedZones.push(`${rule.zone}区(${rule.remark})`);
+      continue;
+    }
 
     const slotContainerTypes = [rule.slot_container_type];
-    const compatibleTypes = getCompatibleSlotTypes(containerType);
     const placeholders = slotContainerTypes.map(() => '?').join(',');
 
     const query = `
@@ -68,10 +84,30 @@ function allocateSlot(containerType, isDangerous, estimatedDepartureTime) {
     if (slot) {
       return { ...slot, rule_remark: rule.remark };
     }
+
+    const availableCount = db.prepare(`
+      SELECT COUNT(*) as count
+      FROM slots
+      WHERE zone = ?
+        AND container_type IN (${placeholders})
+        AND is_occupied = 0
+        AND is_sealed = 0
+    `).get(rule.zone, ...slotContainerTypes).count;
+
+    if (availableCount === 0) {
+      fullZones.push(`${rule.zone}区(${rule.remark})`);
+    }
   }
 
-  const zoneDesc = rules.map(r => `${r.zone}区(${r.remark})`).join(' → ');
-  throw new Error(`${containerType}${isDangerous ? '(危险品)' : ''} 所有可用堆区均已满或封闭，分配路径: ${zoneDesc}`);
+  const reasons = [];
+  if (sealedZones.length > 0) reasons.push(`封区: ${sealedZones.join('、')}`);
+  if (fullZones.length > 0) reasons.push(`容量已满: ${fullZones.join('、')}`);
+  if (incompatibleZones.length > 0) reasons.push(`箱型不兼容: ${incompatibleZones.join('、')}`);
+
+  const reasonText = reasons.length > 0 ? reasons.join('；') : '未知原因';
+  throw new Error(
+    `${containerType}${isDangerous ? '(危险品)' : ''} 无可用堆位。${reasonText}`
+  );
 }
 
 function container_type_full_name(type) {
@@ -80,6 +116,21 @@ function container_type_full_name(type) {
 }
 
 function occupySlot(slotCode, containerNo) {
+  const slotInfo = getSlotInfo(slotCode);
+  if (!slotInfo) {
+    throw new Error(`堆位 ${slotCode} 不存在`);
+  }
+  if (slotInfo.is_sealed) {
+    const err = new Error(`堆位 ${slotCode} 已被封闭，无法使用`);
+    err.code = 'SLOT_SEALED';
+    throw err;
+  }
+  if (slotInfo.is_occupied) {
+    const err = new Error(`堆位 ${slotCode} 已被占用`);
+    err.code = 'SLOT_OCCUPIED';
+    throw err;
+  }
+
   const result = db.prepare(`
     UPDATE slots 
     SET is_occupied = 1, container_no = ?, updated_at = datetime('now', 'localtime')
@@ -87,14 +138,36 @@ function occupySlot(slotCode, containerNo) {
   `).run(containerNo, slotCode);
 
   if (result.changes === 0) {
-    throw new Error(`堆位 ${slotCode} 不可用`);
+    const err = new Error(`堆位 ${slotCode} 不可用（可能已被占用或封闭）`);
+    err.code = 'SLOT_UNAVAILABLE';
+    throw err;
   }
 
   return true;
 }
 
-function releaseSlot(slotCode) {
-  if (!slotCode) return false;
+function releaseSlot(slotCode, options = {}) {
+  const { containerNo, strict = false } = options;
+  if (!slotCode) {
+    if (strict) throw new Error('释放堆位失败：堆位编码为空');
+    return false;
+  }
+
+  const slotInfo = getSlotInfo(slotCode);
+  if (!slotInfo) {
+    if (strict) throw new Error(`释放堆位失败：堆位 ${slotCode} 不存在`);
+    return false;
+  }
+
+  if (containerNo && slotInfo.container_no && slotInfo.container_no !== containerNo) {
+    if (strict) {
+      throw new Error(
+        `释放堆位失败：堆位 ${slotCode} 当前由箱 ${slotInfo.container_no} 占用，而非 ${containerNo}`
+      );
+    }
+    return false;
+  }
+
   const result = db.prepare(`
     UPDATE slots 
     SET is_occupied = 0, container_no = NULL, updated_at = datetime('now', 'localtime')
@@ -316,6 +389,7 @@ module.exports = {
   occupySlot,
   releaseSlot,
   getSlotInfo,
+  getZoneType,
   getYardOccupancy,
   getSlotList,
   sealZone,
