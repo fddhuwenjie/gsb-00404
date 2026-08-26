@@ -29,9 +29,21 @@ function containerArrival(data) {
     throw new Error(`箱号 ${containerNo} 已在场内，状态: ${getStatusText(existing.status)}，禁止重复进场`);
   }
 
-  const slot = slotService.allocateSlot(containerType, isDangerous, estimatedDepartureTime);
-
   const transaction = db.transaction(() => {
+    const slot = slotService.allocateSlot(containerType, isDangerous, estimatedDepartureTime);
+
+    if (isDangerous) {
+      const zoneType = slotService.getZoneType(slot.zone);
+      if (zoneType !== 'dangerous') {
+        throw new Error(`危险品箱只能分配到危险品区，但分配到了普通区 ${slot.zone} 区`);
+      }
+    } else {
+      const zoneType = slotService.getZoneType(slot.zone);
+      if (zoneType === 'dangerous') {
+        throw new Error(`普通箱不能分配到危险品区 ${slot.zone} 区`);
+      }
+    }
+
     slotService.occupySlot(slot.slot_code, containerNo);
 
     if (existing && existing.status === 'departed') {
@@ -66,9 +78,11 @@ function containerArrival(data) {
       INSERT INTO move_records (container_no, from_slot, to_slot, move_type, operator, reason)
       VALUES (?, NULL, ?, '进场', ?, '集装箱进场')
     `).run(containerNo, slot.slot_code, operator || 'system');
+
+    return slot;
   });
 
-  transaction();
+  const slot = transaction();
 
   return {
     containerNo,
@@ -112,7 +126,7 @@ function containerDeparture(containerNo, operator) {
 
   const transaction = db.transaction(() => {
     const slotBeforeDeparture = container.current_slot;
-    slotService.releaseSlot(slotBeforeDeparture);
+    slotService.releaseSlot(slotBeforeDeparture, { containerNo, strict: true });
 
     db.prepare(`
       UPDATE containers 

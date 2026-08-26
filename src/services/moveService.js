@@ -17,8 +17,26 @@ function moveContainer(containerNo, targetSlot, operator, reason) {
   }
 
   const sourceSlot = container.current_slot;
+  if (!sourceSlot) {
+    throw new Error(`箱号 ${containerNo} 当前无有效堆位，无法移箱`);
+  }
+
   if (sourceSlot === targetSlot) {
     throw new Error('目标堆位与当前堆位相同，无需移箱');
+  }
+
+  const sourceSlotInfo = slotService.getSlotInfo(sourceSlot);
+  if (!sourceSlotInfo) {
+    throw new Error(`原堆位 ${sourceSlot} 不存在，数据异常`);
+  }
+  if (!sourceSlotInfo.is_occupied) {
+    throw new Error(`原堆位 ${sourceSlot} 未被占用，数据异常`);
+  }
+  if (sourceSlotInfo.container_no !== containerNo) {
+    throw new Error(
+      `原堆位 ${sourceSlot} 当前由箱 ${sourceSlotInfo.container_no} 占用，` +
+      `与移箱对象 ${containerNo} 不一致，数据异常`
+    );
   }
 
   const targetSlotInfo = slotService.getSlotInfo(targetSlot);
@@ -40,14 +58,20 @@ function moveContainer(containerNo, targetSlot, operator, reason) {
   }
 
   const transaction = db.transaction(() => {
-    slotService.releaseSlot(sourceSlot);
+    slotService.releaseSlot(sourceSlot, { containerNo, strict: true });
     slotService.occupySlot(targetSlot, containerNo);
 
-    db.prepare(`
+    const updateResult = db.prepare(`
       UPDATE containers 
       SET current_slot = ?, updated_at = datetime('now', 'localtime')
-      WHERE container_no = ?
-    `).run(targetSlot, containerNo);
+      WHERE container_no = ? AND current_slot = ?
+    `).run(targetSlot, containerNo, sourceSlot);
+
+    if (updateResult.changes === 0) {
+      throw new Error(
+        `更新箱 ${containerNo} 堆位失败（当前堆位已不是 ${sourceSlot}）`
+      );
+    }
 
     db.prepare(`
       INSERT INTO move_records (container_no, from_slot, to_slot, move_type, operator, reason)
