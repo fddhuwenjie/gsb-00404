@@ -11,7 +11,46 @@ const STORAGE_FEE_RATES = {
 };
 
 const FREE_DAYS = 3;
+const NORMAL_RATE_DAYS = 4;
 const INSPECTION_FEE = 200;
+
+function getRate(containerType) {
+  return STORAGE_FEE_RATES[containerType] || STORAGE_FEE_RATES['20GP'];
+}
+
+function computeDaysInYard(arrivalTime, now = new Date()) {
+  const arrival = new Date(arrivalTime);
+  const diffTime = Math.abs(now.getTime() - arrival.getTime());
+  return Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+}
+
+function computeStorageFeeByDays(containerType, daysInYard) {
+  const rate = getRate(containerType);
+  let normalDays = 0;
+  let overtimeDays = 0;
+  let storageFee = 0;
+
+  if (daysInYard > FREE_DAYS) {
+    normalDays = Math.min(daysInYard - FREE_DAYS, NORMAL_RATE_DAYS);
+    overtimeDays = Math.max(0, daysInYard - FREE_DAYS - NORMAL_RATE_DAYS);
+    storageFee = normalDays * rate.normal + overtimeDays * rate.overtime;
+  }
+
+  return {
+    totalDays: daysInYard,
+    freeDays: FREE_DAYS,
+    normalDays,
+    overtimeDays,
+    normalRate: rate.normal,
+    overtimeRate: rate.overtime,
+    storageFee,
+  };
+}
+
+function computeStorageFeeForContainer(container, now = new Date()) {
+  const days = computeDaysInYard(container.arrival_time, now);
+  return computeStorageFeeByDays(container.container_type, days);
+}
 
 function calculateStorageFee(containerNo) {
   const container = getContainer(containerNo);
@@ -23,24 +62,11 @@ function calculateStorageFee(containerNo) {
     return { totalFee: container.total_fee, paidAmount: container.paid_amount };
   }
 
-  const arrivalTime = new Date(container.arrival_time);
-  const now = new Date();
-  const diffTime = Math.abs(now - arrivalTime);
-  const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
-  const rate = STORAGE_FEE_RATES[container.container_type];
-  let storageFee = 0;
-
-  if (diffDays > FREE_DAYS) {
-    const normalDays = Math.min(diffDays - FREE_DAYS, 4);
-    const overtimeDays = Math.max(0, diffDays - FREE_DAYS - 4);
-    storageFee = normalDays * rate.normal + overtimeDays * rate.overtime;
-  }
-
-  const totalFee = storageFee + INSPECTION_FEE;
+  const fee = computeStorageFeeForContainer(container);
+  const totalFee = fee.storageFee + INSPECTION_FEE;
 
   db.prepare(`
-    UPDATE containers 
+    UPDATE containers
     SET total_fee = ?, updated_at = datetime('now', 'localtime')
     WHERE container_no = ?
   `).run(totalFee, containerNo);
@@ -49,9 +75,13 @@ function calculateStorageFee(containerNo) {
 
   return {
     containerNo,
-    totalDays: diffDays,
-    freeDays: FREE_DAYS,
-    storageFee,
+    totalDays: fee.totalDays,
+    freeDays: fee.freeDays,
+    normalDays: fee.normalDays,
+    overtimeDays: fee.overtimeDays,
+    normalRate: fee.normalRate,
+    overtimeRate: fee.overtimeRate,
+    storageFee: fee.storageFee,
     inspectionFee: INSPECTION_FEE,
     totalFee,
     paidAmount: container.paid_amount,
@@ -102,13 +132,13 @@ function payFee(containerNo, amount, paymentMethod, operator) {
     const newPaidAmount = updatedContainer.paid_amount + amount;
 
     db.prepare(`
-      UPDATE containers 
+      UPDATE containers
       SET paid_amount = ?, updated_at = datetime('now', 'localtime')
       WHERE container_no = ?
     `).run(newPaidAmount, containerNo);
 
     db.prepare(`
-      INSERT INTO fee_records 
+      INSERT INTO fee_records
         (container_no, fee_type, amount, payment_time, payment_method)
       VALUES (?, 'storage_fee', ?, datetime('now', 'localtime'), ?)
     `).run(containerNo, amount, paymentMethod || 'cash');
@@ -159,40 +189,63 @@ function getStorageFeeStats(startDate, endDate) {
   const start = startDate || new Date(new Date().setDate(1)).toISOString().split('T')[0];
   const end = endDate || new Date().toISOString().split('T')[0];
 
-  const query = `
-    SELECT 
-      c.container_type,
-      COUNT(DISTINCT c.container_no) as container_count,
-      SUM(
-        CASE 
-          WHEN julianday('now') - julianday(c.arrival_time) > ${FREE_DAYS}
-          THEN (julianday('now') - julianday(c.arrival_time) - ${FREE_DAYS}) 
-               * CASE c.container_type
-                   WHEN '20GP' THEN 50
-                   WHEN '40GP' THEN 80
-                   WHEN '40HQ' THEN 100
-                   ELSE 50
-                 END
-          ELSE 0
-        END
-      ) as estimated_storage_fee,
-      SUM(c.total_fee) as total_fee,
-      SUM(c.paid_amount) as total_paid,
-      SUM(c.total_fee - c.paid_amount) as total_unpaid
-    FROM containers c
-    WHERE c.status IN ('in_yard', 'locked')
-      AND c.arrival_time BETWEEN ? AND ?
-    GROUP BY c.container_type
-    ORDER BY total_fee DESC
-  `;
+  const rows = db.prepare(`
+    SELECT container_no, container_type, arrival_time, total_fee, paid_amount
+    FROM containers
+    WHERE status IN ('in_yard', 'locked')
+      AND arrival_time BETWEEN ? AND ?
+  `).all(start + ' 00:00:00', end + ' 23:59:59');
 
-  return db.prepare(query).all(start + ' 00:00:00', end + ' 23:59:59');
+  const now = new Date();
+  const groups = new Map();
+
+  for (const row of rows) {
+    const fee = computeStorageFeeByDays(
+      row.container_type,
+      computeDaysInYard(row.arrival_time, now)
+    );
+
+    let group = groups.get(row.container_type);
+    if (!group) {
+      group = {
+        container_type: row.container_type,
+        container_count: 0,
+        estimated_storage_fee: 0,
+        normal_fee_days: 0,
+        overtime_fee_days: 0,
+        total_fee: 0,
+        total_paid: 0,
+        total_unpaid: 0,
+      };
+      groups.set(row.container_type, group);
+    }
+
+    group.container_count += 1;
+    group.estimated_storage_fee += fee.storageFee;
+    group.normal_fee_days += fee.normalDays;
+    group.overtime_fee_days += fee.overtimeDays;
+    group.total_fee += row.total_fee || 0;
+    group.total_paid += row.paid_amount || 0;
+    group.total_unpaid += (row.total_fee || 0) - (row.paid_amount || 0);
+  }
+
+  const round2 = (n) => Math.round(n * 100) / 100;
+
+  return [...groups.values()]
+    .map((group) => ({
+      ...group,
+      estimated_storage_fee: round2(group.estimated_storage_fee),
+      total_fee: round2(group.total_fee),
+      total_paid: round2(group.total_paid),
+      total_unpaid: round2(group.total_unpaid),
+    }))
+    .sort((a, b) => b.estimated_storage_fee - a.estimated_storage_fee);
 }
 
 function getOverdueContainers(page = 1, pageSize = 20) {
   const countQuery = `
-    SELECT COUNT(*) as total 
-    FROM containers 
+    SELECT COUNT(*) as total
+    FROM containers
     WHERE status IN ('in_yard', 'locked')
       AND julianday('now') - julianday(arrival_time) > ?
   `;
@@ -200,18 +253,21 @@ function getOverdueContainers(page = 1, pageSize = 20) {
 
   const offset = (page - 1) * pageSize;
   const listQuery = `
-    SELECT 
-      c.*,
-      CAST(julianday('now') - julianday(c.arrival_time) AS INTEGER) as days_in_yard,
-      (c.total_fee - c.paid_amount) as unpaid_amount
-    FROM containers c
+    SELECT *
+    FROM containers
     WHERE status IN ('in_yard', 'locked')
-      AND julianday('now') - julianday(c.arrival_time) > ?
-    ORDER BY days_in_yard DESC
+      AND julianday('now') - julianday(arrival_time) > ?
+    ORDER BY julianday('now') - julianday(arrival_time) DESC
     LIMIT ? OFFSET ?
   `;
 
   const list = db.prepare(listQuery).all(FREE_DAYS, pageSize, offset);
+
+  const now = new Date();
+  list.forEach((container) => {
+    container.days_in_yard = computeDaysInYard(container.arrival_time, now);
+    container.unpaid_amount = container.total_fee - container.paid_amount;
+  });
 
   return { list, total, page, pageSize };
 }
@@ -222,7 +278,11 @@ module.exports = {
   getFeeRecords,
   getStorageFeeStats,
   getOverdueContainers,
+  computeDaysInYard,
+  computeStorageFeeByDays,
+  computeStorageFeeForContainer,
   FREE_DAYS,
+  NORMAL_RATE_DAYS,
   STORAGE_FEE_RATES,
   INSPECTION_FEE,
 };

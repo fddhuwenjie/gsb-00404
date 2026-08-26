@@ -29,10 +29,15 @@ function containerArrival(data) {
     throw new Error(`箱号 ${containerNo} 已在场内，状态: ${getStatusText(existing.status)}，禁止重复进场`);
   }
 
-  const slot = slotService.allocateSlot(containerType, isDangerous, estimatedDepartureTime);
+  let allocatedSlot = null;
 
   const transaction = db.transaction(() => {
-    slotService.occupySlot(slot.slot_code, containerNo);
+    allocatedSlot = slotService.claimSlotForArrival(
+      containerType,
+      isDangerous,
+      estimatedDepartureTime,
+      containerNo
+    );
 
     if (existing && existing.status === 'departed') {
       db.prepare(`
@@ -52,28 +57,28 @@ function containerArrival(data) {
             inspection_conclusion = NULL,
             updated_at = datetime('now', 'localtime')
         WHERE container_no = ?
-      `).run(containerType, isDangerous ? 1 : 0, slot.slot_code, estimatedDepartureTime, containerNo);
+      `).run(containerType, isDangerous ? 1 : 0, allocatedSlot.slot_code, estimatedDepartureTime, containerNo);
     } else {
       db.prepare(`
-        INSERT INTO containers 
-          (container_no, container_type, is_dangerous, status, current_slot, 
+        INSERT INTO containers
+          (container_no, container_type, is_dangerous, status, current_slot,
            arrival_time, estimated_departure_time, fee_status, inspection_status)
         VALUES (?, ?, ?, 'in_yard', ?, datetime('now', 'localtime'), ?, 'unpaid', 'pending')
-      `).run(containerNo, containerType, isDangerous ? 1 : 0, slot.slot_code, estimatedDepartureTime);
+      `).run(containerNo, containerType, isDangerous ? 1 : 0, allocatedSlot.slot_code, estimatedDepartureTime);
     }
 
     db.prepare(`
       INSERT INTO move_records (container_no, from_slot, to_slot, move_type, operator, reason)
       VALUES (?, NULL, ?, '进场', ?, '集装箱进场')
-    `).run(containerNo, slot.slot_code, operator || 'system');
+    `).run(containerNo, allocatedSlot.slot_code, operator || 'system');
   });
 
   transaction();
 
   return {
     containerNo,
-    slot: slot.slot_code,
-    zone: slot.zone,
+    slot: allocatedSlot.slot_code,
+    zone: allocatedSlot.zone,
     arrivalTime: new Date().toLocaleString('zh-CN'),
   };
 }
