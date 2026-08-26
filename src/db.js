@@ -12,7 +12,15 @@ if (!fs.existsSync(exportsDir)) {
   fs.mkdirSync(exportsDir, { recursive: true });
 }
 
-const dbPath = path.join(dataDir, 'yard.db');
+const dbPath = process.env.YARD_DB_PATH
+  ? path.resolve(process.env.YARD_DB_PATH)
+  : path.join(dataDir, 'yard.db');
+
+const dbDir = path.dirname(dbPath);
+if (!fs.existsSync(dbDir)) {
+  fs.mkdirSync(dbDir, { recursive: true });
+}
+
 const db = new Database(dbPath);
 
 db.pragma('journal_mode = WAL');

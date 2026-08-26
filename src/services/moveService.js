@@ -40,11 +40,14 @@ function moveContainer(containerNo, targetSlot, operator, reason) {
   }
 
   const transaction = db.transaction(() => {
-    slotService.releaseSlot(sourceSlot);
     slotService.occupySlot(targetSlot, containerNo);
 
+    if (sourceSlot) {
+      slotService.releaseSlot(sourceSlot);
+    }
+
     db.prepare(`
-      UPDATE containers 
+      UPDATE containers
       SET current_slot = ?, updated_at = datetime('now', 'localtime')
       WHERE container_no = ?
     `).run(targetSlot, containerNo);
@@ -55,7 +58,12 @@ function moveContainer(containerNo, targetSlot, operator, reason) {
     `).run(containerNo, sourceSlot, targetSlot, operator || 'system', reason || '正常移箱');
   });
 
-  transaction();
+  try {
+    transaction();
+  } catch (err) {
+    compensateFailedMove(sourceSlot, targetSlot, containerNo);
+    throw err;
+  }
 
   return {
     containerNo,
@@ -63,6 +71,46 @@ function moveContainer(containerNo, targetSlot, operator, reason) {
     toSlot: targetSlot,
     moveTime: new Date().toLocaleString('zh-CN'),
   };
+}
+
+function compensateFailedMove(sourceSlot, targetSlot, containerNo) {
+  try {
+    const compensation = db.transaction(() => {
+      if (sourceSlot) {
+        const sourceInfo = slotService.getSlotInfo(sourceSlot);
+        if (sourceInfo && !sourceInfo.is_sealed &&
+            (sourceInfo.container_no === null || sourceInfo.container_no === containerNo)) {
+          db.prepare(`
+            UPDATE slots
+            SET is_occupied = 1, container_no = ?, updated_at = datetime('now', 'localtime')
+            WHERE slot_code = ? AND (container_no IS NULL OR container_no = ?)
+          `).run(containerNo, sourceSlot, containerNo);
+        }
+      }
+
+      const targetInfo = slotService.getSlotInfo(targetSlot);
+      if (targetInfo && targetInfo.container_no === containerNo) {
+        db.prepare(`
+          UPDATE slots
+          SET is_occupied = 0, container_no = NULL, updated_at = datetime('now', 'localtime')
+          WHERE slot_code = ? AND container_no = ?
+        `).run(targetSlot, containerNo);
+      }
+
+      const container = containerService.getContainer(containerNo);
+      if (container && container.current_slot === targetSlot) {
+        db.prepare(`
+          UPDATE containers
+          SET current_slot = ?, updated_at = datetime('now', 'localtime')
+          WHERE container_no = ? AND current_slot = ?
+        `).run(sourceSlot, containerNo, targetSlot);
+      }
+    });
+
+    compensation();
+  } catch (compErr) {
+    console.error(`移箱补偿失败(箱号${containerNo}):`, compErr.message);
+  }
 }
 
 function getMoveHistory(containerNo, page = 1, pageSize = 20) {
